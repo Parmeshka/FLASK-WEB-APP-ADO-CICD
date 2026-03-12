@@ -1,0 +1,76 @@
+trigger:
+  branches:
+    include: [ main ]
+paths:
+  include:
+    - app/*
+    - infra/*
+
+pool:
+  vmImage: 'ubuntu-latest'
+
+variables:
+  azureServiceConnection: 'SC-Azure-Sub'
+  location: 'eastus'
+  rgName: 'rg-webapp-cicd'
+  webAppName: 'flask-$(Build.SourceBranchName)-$(Build.BuildId)'  # unique-ish
+
+stages:
+- stage: Provision
+  displayName: 'Provision Infra (Bicep)'
+  jobs:
+  - job: DeployInfra
+    steps:
+    - task: AzureCLI@2
+      displayName: 'Deploy App Service Plan + Web App'
+      inputs:
+        azureSubscription: $(azureServiceConnection)
+        scriptType: bash
+        scriptLocation: inlineScript
+        inlineScript: |
+          set -e
+          az group create -n $rgName -l $location
+          az deployment group create \
+            --resource-group $rgName \
+            --template-file infra/webapp.bicep \
+            --parameters webAppName='$(webAppName)'
+
+- stage: Build
+  displayName: 'Build Artifact'
+  dependsOn: Provision
+  jobs:
+  - job: BuildPkg
+    steps:
+    - task: UsePythonVersion@0
+      inputs:
+        versionSpec: '3.11'
+    - script: |
+        cd app
+        python -m pip install -U pip wheel
+        pip wheel -r requirements.txt -w ./wheels
+        echo "Preparing artifact"
+        mkdir -p $(Build.ArtifactStagingDirectory)/app
+        cp -r * $(Build.ArtifactStagingDirectory)/app/
+      displayName: 'Build Python wheels'
+    - publish: $(Build.ArtifactStagingDirectory)
+      artifact: drop
+
+- stage: Deploy
+  displayName: 'Deploy to Azure Web App'
+  dependsOn: Build
+  jobs:
+  - deployment: DeployWeb
+    environment: 'prod'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - download: current
+            artifact: drop
+          - task: AzureWebApp@1
+            displayName: 'Deploy to Web App'
+            inputs:
+              azureSubscription: $(azureServiceConnection)
+              appName: $(webAppName)
+              package: '$(Pipeline.Workspace)/drop/app'
+              runtimeStack: 'PYTHON|3.11'
